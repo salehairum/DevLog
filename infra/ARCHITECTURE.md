@@ -17,9 +17,8 @@ Developer pushes application changes to main
       ├── exchanges GitHub OIDC token for an AWS role
       ├── builds changed frontend/backend images
       ├── pushes images to Amazon ECR
-      └── attempts to update image tags in the repository's compose.yml
-
-      Ansible deployment is a separate operation
+      ├── updates deployment.env with the published commit tags
+      └── runs Ansible through the AWS SSM connection
                  │
                  ▼
       AWS Systems Manager Session Manager
@@ -141,15 +140,12 @@ image registry, and configuration resources separate.
 configuration. It enables bucket versioning and server-side encryption. The
 main backend uses that bucket for remote state and enables S3's native
 lockfile (`use_lockfile = true`) so concurrent Terraform operations do not
-silently overwrite one another. The backend bucket name is fixed in
-`terraform/backend.tf`; the bootstrap `project_name` must produce exactly that
-name or initialization will not use the bucket bootstrap created.
+silently overwrite one another. 
 
 Bootstrap is separate because the main backend cannot use a bucket before that
 bucket exists. Its own Terraform state is local, so it needs separate care and
 backup. The bootstrap bucket currently has `force_destroy = true`; destroying
-the bootstrap stack can therefore remove the bucket and its contents. That
-setting makes accidental teardown a potentially serious state-recovery risk.
+the bootstrap stack can therefore remove the bucket and its contents. 
 
 Terraform state is operationally sensitive: it describes infrastructure and
 may include provider-returned metadata. Protect access to the state bucket and
@@ -172,14 +168,7 @@ The security group allows inbound TCP 80 and 443 from anywhere. SSH is only
 added when `allowed_ssh_cidr` is configured; its default is unset. Ansible is
 configured to use SSM rather than SSH, so SSH is not required for the current
 management path. The Nginx configuration in this repository listens on port
-80; allowing port 443 at the security-group layer does not itself configure
-TLS, a certificate, or an HTTPS listener.
-
-There is no load balancer, private application subnet, multi-AZ fleet, or
-elastic IP configured in the active Terraform resources. The commented-out
-elastic IP resource is not deployed. A recreated instance may therefore have
-a different public IP, and this design has a single-host availability and
-capacity boundary.
+80.
 
 ### ECR image repositories
 
@@ -205,8 +194,7 @@ The `parameter_store` module creates three `SecureString` parameters:
 Terraform creates the parameter names, but uses placeholder values and
 ignores later value changes. The actual runtime contents are populated
 separately; the configuration files and service-account material should not be
-committed to the repository. Since no customer-managed KMS key is configured,
-SecureString uses Parameter Store's default AWS-managed encryption key.
+committed to the repository. 
 
 During deployment, Ansible retrieves the parameter contents with decryption
 enabled, writes them to the host with restrictive file permissions, and marks
@@ -220,8 +208,7 @@ while the application is deployed.
 
 The `ansible_ssm_bucket` module creates a separate S3 bucket used by the
 Ansible AWS SSM connection plugin for file transfers. It blocks public access
-and enables AES-256 server-side encryption. This is not the Terraform state
-bucket and is not the application artifact store; ECR stores the images.
+and enables AES-256 server-side encryption.
 
 ### Terraform module map
 
@@ -235,7 +222,7 @@ bucket and is not the application artifact store; ECR stores the images.
 | `parameter_store` | Create SecureString parameter paths for application configuration |
 | `ansible_ssm_bucket` | Create the private S3 transfer bucket for Ansible over SSM |
 
-## Ansible responsibilities and current scope
+## Ansible responsibilities and scope
 
 Ansible is split into machine setup and application deployment because these
 have different lifecycles.
@@ -266,60 +253,29 @@ avoids requiring SSH for normal management. The instance must be registered
 and online in Systems Manager, and the operator/controller needs AWS
 permissions plus access to the configured transfer bucket.
 
-The inventory contains the EC2 instance ID and transfer-bucket name, so those
-values must be updated when Terraform creates a different instance or bucket.
-The Compose template also currently embeds the ECR registry address, and the
-playbook/template specify the deployment region directly; these values need
-to remain consistent with the Terraform and AWS account/region configuration.
-
 ## Image build versus deployment
 
-The current GitHub Actions workflow:
+The GitHub Actions workflow:
 
-1. Runs on pushes to `main` and can also be started manually.
-2. Detects whether backend or frontend paths changed.
-3. Assumes the GitHub OIDC role.
+1. Runs on pushes to `main` that change the backend or frontend paths, and can
+   also be started manually.
+2. Reads the last published tags from [`deployment.env`](../deployment.env),
+   then detects which application components need rebuilding from the changed
+   files.
+3. Assumes the GitHub OIDC role and logs in to ECR.
 4. Builds and pushes only the changed component images, tagged with both
-   `latest` and a short commit SHA.
-5. Attempts to update ECR-prefixed image tags in the root `compose.yml` and
-   pushes that update if the file changed.
+   `latest` and the short commit SHA.
+5. Updates the matching `BACKEND_IMAGE_TAG` or `FRONTEND_IMAGE_TAG` entry in
+   `deployment.env` and commits that file when a tag changed.
+6. Installs Ansible, the AWS Session Manager plugin, and the required
+   collections on the GitHub Actions runner.
+7. Reads both deployment tags and runs `ansible-playbook deploy.yml`, supplying
+   `backend_tag` and `frontend_tag`. Ansible renders the ECR-backed Compose
+   template on EC2 and starts or updates the containers.
 
-The workflow does **not** run `ansible-playbook` or connect to EC2 to apply the
-release. Image publication and host deployment are separate operations in the
-current setup. The Ansible deployment requires the desired image tags to be
-provided to its playbook variables (`backend_tag` and `frontend_tag`).
-
-There is a current image-reference mismatch to be aware of: the workflow's
-replacement pattern looks for the AWS ECR registry address, but the checked-in
-root `compose.yml` currently uses Docker Hub image references. As written, the
-tag-replacement step will not match those current references. The EC2 Compose
-file is generated independently from the Ansible template, which already uses
-ECR references. A change to one file does not automatically render or deploy
-the other.
-
-## Current boundaries and operational considerations
-
-- **Single instance:** EC2, Docker, MongoDB, and Chroma storage share one host.
-  There is no automatic horizontal scaling or failover.
-- **Persistence is local:** MongoDB's named volume and Chroma's bind mount are
-  on the EC2 host. Backups and recovery are not provisioned by the Terraform
-  shown here.
-- **Public entry point:** the instance has a public IP and accepts HTTP on
-  port 80 from anywhere. Port 443 is allowed in the security group, but the
-  checked-in Nginx configuration only listens on port 80. HTTPS/TLS termination
-  is not provisioned here.
-- **SSM is management, not a private subnet:** SSM replaces SSH for Ansible
-  access, but the instance remains in a public subnet with outbound internet
-  access in this design.
-- **Configuration is partly fixed in files:** the SSM region/path, security
-  policy parameter path, inventory values, and ECR address in the Ansible
-  template must agree with the chosen Terraform variables and AWS account.
-- **Deployment is not continuous delivery end-to-end:** CI publishes image
-  artifacts but does not execute the Ansible deploy playbook.
-- **Destroy behavior matters:** ECR repositories are configured with
-  `force_delete = true`, and the Terraform state bucket bootstrap also uses
-  `force_destroy = true`. Review the impact before destroying either stack.
-
-These are descriptions of the current implementation, not instructions to
-change it. They make explicit where this design trades managed-service
-resilience and automation for a smaller, understandable deployment footprint.
+The tags in `deployment.env` are the deployment state shared between CI and
+Ansible. A manual workflow run compares against the previous commit, while a
+push compares against `github.event.before`; an unchanged component is not
+rebuilt or modified. The root `compose.yml` is not the source of deployed ECR
+tags: it contains the setup that was originally run locally, and EC2 receives
+`infra/ansible/templates/compose.yml.j2` rendered from the commit-derived tags.
